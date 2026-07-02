@@ -1,212 +1,183 @@
 # Rust FFI AI API Client
 
-A cross-platform Rust library providing a unified interface to the **Femi Market** AI API. It wraps various generative AI models (image generation, video generation, LLM chat, and audio transcription) behind a safe, high-level Rust API and exposes stable C-compatible FFI symbols for integration with native mobile apps (Android via JNI, iOS via Objective-C/Swift) and web browsers (WASM).
+A cross-platform Rust library providing a unified interface to the **Femi Market** AI API. It wraps various generative AI models (image generation, video generation, LLM chat, and audio transcription) behind a safe, high-level Rust API and exposes stable C-compatible FFI symbols for integration with native mobile apps (Android/iOS) and WebAssembly (Wasm).
 
 ## Features
 
 - **Multi-Model Support**: Wrappers for Flux 2 (Dev, Klein, Pro), Z Image Turbo, Nano Banana 2, LTX-2 (Audio-to-Video), Qwen 3 (LLM), and Qwen 3 ASR (Audio Transcription).
-- **Cross-Platform Compilation**:
-  - **Native (Linux/macOS/Windows)**: Exposes `extern "C"` functions for direct FFI usage.
-  - **Android**: Generates JNI bindings via `src/jni_api.rs` for seamless Kotlin/Java integration.
-  - **WebAssembly**: Exposes `async` functions via `wasm-bindgen` for browser usage.
-- **Resilient Error Handling**: Automatically handles HTTP errors, authentication failures (402 Top-up), and timeouts by returning embedded fallback assets (images/videos) or specific error strings.
-- **Cancellation Support**: Native FFI functions accept a `cancel_flag` pointer. If set, the operation can be aborted mid-flight, returning a fallback asset immediately.
-- **Unified Response Format**: All functions return raw bytes (`Vec<u8>` or `*mut u8`), allowing the caller to handle images, videos, or JSON text uniformly.
+- **Cross-Platform**:
+  - **Native**: Exposes `extern "C"` functions for direct integration with C/C++, Kotlin (Android), Swift (iOS), etc.
+  - **WebAssembly**: Exposes `#[wasm_bindgen]` async functions for browser-based usage.
+- **Robust Error Handling**: Automatically handles HTTP errors, authentication failures (402 Top-up), and network timeouts by returning embedded fallback assets (images/videos) or specific error strings.
+- **Cancellation Support**: Native FFI functions accept a cancel flag pointer to abort long-running requests gracefully.
+- **Unified Response Format**: All image/video endpoints return raw bytes; LLM/ASR endpoints return JSON or UTF-8 strings.
 
 ## Architecture
 
-The project is structured around a shared core logic pattern repeated across model-specific modules.
+The project is structured around a shared core logic pattern repeated for each model:
 
-### Directory Structure
+1.  **`core_*` Functions**: Async Rust functions that construct the JSON payload, send the request to `https://femi.market/api`, and parse the response.
+2.  **`native` Module**: Contains `extern "C"` functions that bridge C types (`*const c_char`, `*mut u8`) to Rust strings/bytes. It manages the Tokio runtime and cancellation logic.
+3.  **`wasm` Module**: Contains `#[wasm_bindgen]` functions for browser integration.
+4.  **`jni_api` Module**: Generates JNI wrappers for Android/Kotlin integration, mapping C FFI calls to Java method signatures.
 
-```text
-src/
-├── lib.rs              # Crate root, shared utilities (client, runtime, fallback assets)
-├── jni_api.rs          # JNI bindings for Android
-├── flux2_dev_i2i.rs    # Flux 2 Dev Image-to-Image
-├── flux2_klein_i2i.rs  # Flux 2 Klein Image-to-Image
-├── flux2_pro.rs        # Flux 2 Pro Text-to-Image
-├── z_image_turbo.rs    # Z Image Turbo Text-to-Image
-├── nano_banana2.rs     # Nano Banana 2 Text-to-Image
-├── ltx2_3a2v.rs        # LTX-2 Audio-to-Video
-├── qwen3_6_35b_a3b.rs  # Qwen 3 LLM Chat
-└── qwen3_asr_flash.rs  # Qwen 3 ASR Transcription
-tests/
-└── ...                 # Integration tests for each endpoint
-```
+### Key Files
 
-### Core Logic Pattern
-
-Each model module (e.g., `flux2_pro.rs`) follows this structure:
-
-1.  **`core_<model>` (Async)**: The target-agnostic async function. It constructs a JSON payload, sends a POST request to `https://femi.market/api` using basic auth, and processes the response.
-    -   **Success (200)**: Decodes the base64 `action.file` field from the JSON response into raw bytes.
-    -   **Top-up (402)**: Returns the embedded `TOPUP_IMAGE` or `TOPUP_VIDEO`.
-    -   **Error/Fallback**: Returns `FALLBACK_IMAGE` or `FALLBACK_VIDEO`.
-2.  **`native` Module (Non-WASM)**: Wraps `core_<model>` in an `extern "C"` function.
-    -   Handles C-string conversion.
-    -   Manages a global Tokio runtime (`crate::rt()`) to block on async calls.
-    -   Implements cancellation via a polling loop on a `cancel_flag` pointer.
-    -   Returns a raw pointer (`*mut u8`) and length (`*mut usize`) to the caller.
-3.  **`wasm` Module (WASM32)**: Wraps `core_<model>` in a `#[wasm_bindgen]` async function, returning a `Uint8Array`.
-
-### Shared Utilities (`src/lib.rs`)
-
--   **`client()`**: A singleton `reqwest::Client` with a 10s connect timeout and 600s read timeout.
--   **`rt()`**: A singleton `tokio::Runtime` (2 workers) for blocking async calls in native FFI.
--   **`resolve_image` / `resolve_video`**: Helper functions that parse the JSON response, extract base64 data, or return embedded fallback assets.
--   **Fallback Assets**: Embedded via `include_bytes!` from `assets/`:
-    -   `fallback.png`, `topup.jpg`
-    -   `could-not-generate.mp4`, `topup-video.mp4`
+-   `src/lib.rs`: Crate root. Defines shared constants (`URL`, `FALLBACK_IMAGE`, etc.), the global Tokio runtime, and the HTTP client singleton. Re-exports FFI symbols for testing.
+-   `src/flux2_dev_i2i.rs`, `src/flux2_klein_i2i.rs`, `src/flux2_pro.rs`: Image generation models.
+-   `src/ltx2_3a2v.rs`: Audio-to-Video generation.
+-   `src/nano_banana2.rs`, `src/z_image_turbo.rs`: Alternative image generation models.
+-   `src/qwen3_6_35b_a3b.rs`: LLM chat completion.
+-   `src/qwen3_asr_flash.rs`: Audio transcription/lyrics extraction.
+-   `src/jni_api.rs`: JNI bindings for Android.
 
 ## Installation & Build
 
 ### Prerequisites
 
 -   Rust Toolchain (stable)
--   For Android: `ndk`, `cargo-ndk` or `cargo-apk`
--   For WASM: `wasm-pack`
+-   For Native builds: Standard C/C++ toolchain (for FFI compatibility)
+-   For Android: `ndk`, `cargo-ndk`
+-   For WebAssembly: `wasm-pack`
 
 ### Building
 
-**Native (Linux/macOS/Windows):**
+**Standard Native Build:**
 ```bash
 cargo build --release
 ```
 
-**Android (JNI):**
-```bash
-# Requires cargo-ndk or similar toolchain
-cargo ndk -t arm64-v8a -t armeabi-v7a build --release
-```
-
-**WebAssembly:**
+**WebAssembly Build:**
 ```bash
 wasm-pack build --target web
 ```
 
+**Android Build:**
+```bash
+cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+```
+
 ## Usage
 
-### 1. Native / FFI Integration
+### 1. Native (C/C++/Kotlin/Swift)
 
-The crate exposes stable C symbols. These are re-exported at the crate root for convenience.
+The library exports stable C symbols. You can link against the compiled static/dynamic library and call the functions directly.
 
-**C Signature Example (Flux 2 Pro):**
+**Example: Flux 2 Dev (Image-to-Image)**
+
 ```c
-uint8_t* rust_ffi_flux2_pro(
+// C Header Example
+#include <stdint.h>
+
+// Returns a pointer to the image bytes. 
+// out_len is populated with the byte count.
+// Returns NULL if len is 0.
+uint8_t* rust_ffi_flux2_dev_i2i(
     const char* user,
     const char* password,
+    const char* image_b64,
     const char* prompt,
-    const uint8_t* cancel_flag, // Pointer to atomic u8; set to non-zero to cancel
+    const uint8_t* cancel_flag, // Pointer to atomic u8 for cancellation
     size_t* out_len
 );
 ```
 
-**Rust Usage (Internal):**
-```rust
-use rust_ffi::rust_ffi_flux2_pro;
+**Cancellation Logic:**
+To cancel a request, set the byte at `cancel_flag` to `1`. The native wrapper polls this flag every 10ms. If set, it aborts the async task and returns the fallback image.
 
-let user = CString::new("my_user").unwrap();
-let pass = CString::new("my_pass").unwrap();
-let prompt = CString::new("a red apple").unwrap();
-let mut len = 0;
+**Memory Management:**
+The caller is responsible for freeing the returned `uint8_t*` pointer using `free()` or equivalent, as the Rust side uses `Box::into_raw`.
 
-let ptr = rust_ffi_flux2_pro(
-    user.as_ptr(),
-    pass.as_ptr(),
-    prompt.as_ptr(),
-    std::ptr::null(), // No cancellation
-    &mut len
-);
+### 2. WebAssembly (JavaScript/TypeScript)
 
-if !ptr.is_null() {
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    // Process bytes...
-    unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len))); }
+Use `wasm-pack` to build the Wasm module. The exported functions are async and return `Uint8Array` (for images/videos) or `String` (for text).
+
+**Example: Flux 2 Pro**
+
+```javascript
+import init, { wasm_flux2_pro } from './pkg/rust_ffi.js';
+
+async function generate() {
+    await init();
+    const bytes = await wasm_flux2_pro("user", "pass", "a cat in space");
+    // bytes is a Uint8Array
+    const blob = new Blob([bytes]);
+    const url = URL.createObjectURL(blob);
+    console.log(url);
 }
 ```
 
-### 2. Android (JNI)
+### 3. Android (Kotlin)
 
-The `jni_api.rs` module automatically generates JNI functions mapped to Kotlin/Java methods. The naming convention follows:
-`Java_<package_path>_<class_name>_<method_name>`
+The `jni_api` module generates JNI bindings. You must load the native library in your Android app.
 
-**Kotlin Example:**
+**Kotlin Signature:**
 ```kotlin
-// Assuming package: market.femi.kotlinapi
-// Class: FemiApiJvm
-
 external fun rustFfiFlux2Pro(
     user: String,
     password: String,
     prompt: String,
     cancelFlag: Long
 ): ByteArray
-
-// Usage
-val result = FemiApiJvm.rustFfiFlux2Pro("user", "pass", "cat", 0L)
-```
-
-### 3. WebAssembly (WASM)
-
-**JavaScript/TypeScript Example:**
-```javascript
-import init, { wasm_flux2_pro } from './rust_ffi_wasm.js';
-
-async function generate() {
-    await init();
-    const bytes = await wasm_flux2_pro("user", "pass", "dog");
-    // bytes is a Uint8Array
-    const blob = new Blob([bytes], { type: 'image/png' });
-    const url = URL.createObjectURL(blob);
-    console.log(url);
-}
 ```
 
 ## API Reference
 
 ### Image Generation
 
-| Function (Native) | Function (WASM) | Inputs | Description |
+| Function | Model | Inputs | Output |
 | :--- | :--- | :--- | :--- |
-| `rust_ffi_flux2_pro` | `wasm_flux2_pro` | `user`, `pass`, `prompt` | Flux 2 Pro Text-to-Image |
-| `rust_ffi_flux2_dev_i2i` | `wasm_flux2_dev_i2i` | `user`, `pass`, `image_b64`, `prompt` | Flux 2 Dev Image-to-Image |
-| `rust_ffi_flux2_klein_i2i` | `wasm_flux2_klein_i2i` | `user`, `pass`, `image_b64`, `image2_b64`, `prompt` | Flux 2 Klein Image-to-Image (Multi-Image) |
-| `rust_ffi_z_image_turbo` | `wasm_z_image_turbo` | `user`, `pass`, `prompt` | Z Image Turbo Text-to-Image |
-| `rust_ffi_nano_banana2` | `wasm_nano_banana2` | `user`, `pass`, `prompt` | Nano Banana 2 Text-to-Image |
+| `rust_ffi_flux2_pro` | Flux 2 Pro | `user`, `password`, `prompt` | `Vec<u8>` (Image Bytes) |
+| `rust_ffi_flux2_dev_i2i` | Flux 2 Dev | `user`, `password`, `image_b64`, `prompt` | `Vec<u8>` (Image Bytes) |
+| `rust_ffi_flux2_klein_i2i` | Flux 2 Klein | `user`, `password`, `image_b64`, `image2_b64`, `prompt` | `Vec<u8>` (Image Bytes) |
+| `rust_ffi_z_image_turbo` | Z Image Turbo | `user`, `password`, `prompt` | `Vec<u8>` (Image Bytes) |
+| `rust_ffi_nano_banana2` | Nano Banana 2 | `user`, `password`, `prompt` | `Vec<u8>` (Image Bytes) |
 
 ### Video Generation
 
-| Function (Native) | Function (WASM) | Inputs | Description |
+| Function | Model | Inputs | Output |
 | :--- | :--- | :--- | :--- |
-| `rust_ffi_ltx2_3a2v` | `wasm_ltx2_3a2v` | `user`, `pass`, `image_b64`, `audio_b64`, `prompt` | LTX-2 Audio-to-Video |
+| `rust_ffi_ltx2_3a2v` | LTX-2 | `user`, `password`, `image_b64`, `audio_b64`, `prompt` | `Vec<u8>` (Video Bytes) |
 
-### LLM & Audio
+### Text & Audio
 
-| Function (Native) | Function (WASM) | Inputs | Description |
+| Function | Model | Inputs | Output |
 | :--- | :--- | :--- | :--- |
-| `rust_ffi_qwen3_6_35b_a3b` | `wasm_qwen3_6_35b_a3b` | `user`, `pass`, `messages_json` | Qwen 3 LLM Chat. Input/Output is JSON array of messages. |
-| `rust_ffi_qwen3_asr_flash` | `wasm_qwen3_asr_flash` | `user`, `pass`, `audio_b64` | Qwen 3 ASR. Returns lyrics/transcript string. |
+| `rust_ffi_qwen3_6_35b_a3b` | Qwen 3 LLM | `user`, `password`, `messages_json` | `Vec<u8>` (JSON Array) |
+| `rust_ffi_qwen3_asr_flash` | Qwen 3 ASR | `user`, `password`, `audio_b64` | `Vec<u8>` (UTF-8 String) |
+
+## Error Handling & Fallbacks
+
+The library implements a consistent fallback strategy to ensure UI stability:
+
+1.  **Success (HTTP 200)**: Returns the decoded image/video bytes from the API response (`action.file` base64 decoded).
+2.  **Payment Required (HTTP 402)**: Returns embedded fallback assets:
+    -   Images: `assets/topup.jpg`
+    -   Videos: `assets/topup-video.mp4`
+    -   Text/LLM: Returns specific error strings (e.g., "Top up to transcribe lyrics").
+3.  **Other Errors / Timeouts**: Returns embedded fallback assets:
+    -   Images: `assets/fallback.png`
+    -   Videos: `assets/could-not-generate.mp4`
+    -   Text/LLM: Returns "Could not respond".
 
 ## Testing
 
-Integration tests are located in `tests/`. They require a live connection to the Femi Market API.
+Integration tests are located in `tests/`. They require a funded account on the Femi Market API.
 
-**Run Tests:**
-```bash
-cargo test
-```
+1.  The tests automatically create a new user (`funded-test-{uuid}`) with a default password `abc123`.
+2.  The server auto-funds new accounts with 50 credits.
+3.  Run tests with:
+    ```bash
+    cargo test
+    ```
 
-**Test Behavior:**
--   Tests create a unique user account per run (`funded-test-{uuid}`) to ensure isolation.
--   The server auto-funds new accounts with 50 credits.
--   Tests verify that valid inputs return non-fallback, non-top-up assets.
--   Tests verify error handling (empty inputs, cancellation).
+**Test Structure:**
+-   `tests/api_tests.rs`: Shared helpers for user creation and memory management.
+-   `tests/*_tests.rs`: Specific tests for each model endpoint.
 
 ## Non-Obvious Conventions
 
-1.  **Cancellation**: The `cancel_flag` parameter in native FFI functions is a pointer to an `AtomicU8`. The library polls this memory location every 10ms. Setting the value to any non-zero byte will abort the current request and return the fallback asset immediately.
-2.  **Memory Management (Native)**: Native FFI functions return a `*mut u8` allocated via `Box::into_raw`. The caller **must** free this memory using `Box::from_raw` after use to prevent leaks. The `tests/api_tests.rs` helper `take()` demonstrates this pattern.
-3.  **Base64 Inputs**: All image and audio inputs must be provided as Base64-encoded strings.
-4.  **Fallback Assets**: If the API returns a 402 (Payment Required) or any error, the library does not return an error code. Instead, it returns the bytes of an embedded "Top Up" or "Fallback" image/video. Callers should check the content type or compare against known fallback hashes if they need to distinguish between "success" and "payment required".
-5.  **JSON Messages (Qwen)**: The Qwen 3 LLM function expects a JSON string representing an array of message objects. It returns the same array structure with the assistant's response appended.
+-   **Base64 Encoding**: All image and audio inputs (`image_b64`, `audio_b64`) must be standard Base64 encoded strings.
+-   **LLM Messages**: The Qwen 3 LLM expects a JSON array of message objects (`[{"role": "User", "content": "..."}]`). The API returns the full conversation history with the new assistant message appended.
+-   **Global Runtime**: The native build uses a single global Tokio runtime (`OnceLock`). This is efficient for mobile apps but means all FFI calls share the same thread pool (2 workers).
+-   **Memory Ownership**: In native FFI, the Rust side allocates the output buffer and passes the pointer to C. The C side **must** free this memory. The `out_len` parameter is always populated, even if the pointer is `NULL` (in which case `len` is 0).

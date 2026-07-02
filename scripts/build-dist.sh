@@ -11,6 +11,7 @@
 # Requires: rustup toolchain + `wasm-bindgen` CLI + Xcode command-line tools.
 # Android NDK paths come from `.cargo/config.toml`.
 
+
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
