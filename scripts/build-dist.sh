@@ -29,20 +29,21 @@ for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-
     cargo build --release --target "$t"
 done
 
+mkdir -p "$STAGE/ios-sim" "$STAGE/macos"
 lipo -create \
     target/aarch64-apple-ios-sim/release/librust_ffi.a \
     target/x86_64-apple-ios/release/librust_ffi.a \
-    -output "$STAGE/ios-sim.a"
+    -output "$STAGE/ios-sim/librust_ffi.a"
 lipo -create \
     target/aarch64-apple-darwin/release/librust_ffi.a \
     target/x86_64-apple-darwin/release/librust_ffi.a \
-    -output "$STAGE/macos.a"
+    -output "$STAGE/macos/librust_ffi.a"
 
 mkdir -p "$STAGE/apple"
 xcodebuild -create-xcframework \
     -library target/aarch64-apple-ios/release/librust_ffi.a -headers include/RustFFI \
-    -library "$STAGE/ios-sim.a"                              -headers include/RustFFI \
-    -library "$STAGE/macos.a"                                -headers include/RustFFI \
+    -library "$STAGE/ios-sim/librust_ffi.a"                  -headers include/RustFFI \
+    -library "$STAGE/macos/librust_ffi.a"                    -headers include/RustFFI \
     -output "$STAGE/apple/RustFFI.xcframework"
 (cd "$STAGE/apple" && zip -qry "$OLDPWD/$DIST/RustFFI-apple.zip" RustFFI.xcframework)
 
