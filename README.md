@@ -1,207 +1,212 @@
 # Rust FFI AI API Client
 
-A cross-platform Rust library providing a unified interface to the **Femi Market** AI API. It exposes image generation, video generation, and LLM/ASR capabilities via **C FFI** (for native integration) and **Wasm-bindgen** (for browser integration).
+A cross-platform Rust library providing a unified interface to the **Femi Market** AI API. It wraps various generative AI models (image generation, video generation, LLM chat, and audio transcription) behind a safe, high-level Rust API and exposes stable C-compatible FFI symbols for integration with native mobile apps (Android via JNI, iOS via Objective-C/Swift) and web browsers (WASM).
 
-## Overview
+## Features
 
-This crate acts as a thin, high-performance wrapper around the `https://femi.market/api` endpoint. It handles:
-- Authentication (Basic Auth).
-- Request serialization (JSON).
-- Response parsing and fallback logic (handling errors, top-ups, and empty results).
-- Platform-specific bindings for Android (JNI), Native (C), and WebAssembly.
-
-### Supported Models
-
-| Model | Type | Input | Output |
-| :--- | :--- | :--- | :--- |
-| **Flux 2 Dev I2I** | Image-to-Image | Image, Prompt | Image |
-| **Flux 2 Klein I2I** | Image-to-Image (Dual) | Image 1, Image 2, Prompt | Image |
-| **Flux 2 Pro** | Text-to-Image | Prompt | Image |
-| **LTX-2 3A2V** | Audio-to-Video | Image, Audio, Prompt | Video |
-| **Nano Banana 2** | Text-to-Image | Prompt | Image |
-| **Z-Image Turbo** | Text-to-Image | Prompt | Image |
-| **Qwen 3 6.35B A3B** | LLM Chat | JSON Messages | JSON Messages |
-| **Qwen 3 ASR Flash** | Audio-to-Text | Audio | Text (Lyrics) |
+- **Multi-Model Support**: Wrappers for Flux 2 (Dev, Klein, Pro), Z Image Turbo, Nano Banana 2, LTX-2 (Audio-to-Video), Qwen 3 (LLM), and Qwen 3 ASR (Audio Transcription).
+- **Cross-Platform Compilation**:
+  - **Native (Linux/macOS/Windows)**: Exposes `extern "C"` functions for direct FFI usage.
+  - **Android**: Generates JNI bindings via `src/jni_api.rs` for seamless Kotlin/Java integration.
+  - **WebAssembly**: Exposes `async` functions via `wasm-bindgen` for browser usage.
+- **Resilient Error Handling**: Automatically handles HTTP errors, authentication failures (402 Top-up), and timeouts by returning embedded fallback assets (images/videos) or specific error strings.
+- **Cancellation Support**: Native FFI functions accept a `cancel_flag` pointer. If set, the operation can be aborted mid-flight, returning a fallback asset immediately.
+- **Unified Response Format**: All functions return raw bytes (`Vec<u8>` or `*mut u8`), allowing the caller to handle images, videos, or JSON text uniformly.
 
 ## Architecture
 
-The project is structured into modular feature files, each handling a specific API action.
+The project is structured around a shared core logic pattern repeated across model-specific modules.
 
-### Key Files
+### Directory Structure
 
-- **`src/lib.rs`**: The crate root. Defines shared utilities (`client()`, `resolve_image()`, `resolve_video()`), constants (fallback assets), and re-exports FFI symbols.
-- **`src/flux2_dev_i2i.rs`**, **`src/flux2_pro.rs`**, etc.: Feature-specific modules. Each contains:
-    - `core_<feature>()`: The async logic that builds the JSON payload, sends the HTTP request, and processes the response.
-    - `native` module: Exposes `extern "C"` functions for native platforms.
-    - `wasm` module: Exposes `async` functions for WebAssembly.
-- **`src/jni_api.rs`**: Generates JNI bindings for Android. Uses macros to map Java method signatures to the underlying C FFI functions.
-- **`tests/api_tests.rs`**: Shared test helpers (credential generation, memory management).
-- **`tests/*.rs`**: Integration tests for each model.
+```text
+src/
+├── lib.rs              # Crate root, shared utilities (client, runtime, fallback assets)
+├── jni_api.rs          # JNI bindings for Android
+├── flux2_dev_i2i.rs    # Flux 2 Dev Image-to-Image
+├── flux2_klein_i2i.rs  # Flux 2 Klein Image-to-Image
+├── flux2_pro.rs        # Flux 2 Pro Text-to-Image
+├── z_image_turbo.rs    # Z Image Turbo Text-to-Image
+├── nano_banana2.rs     # Nano Banana 2 Text-to-Image
+├── ltx2_3a2v.rs        # LTX-2 Audio-to-Video
+├── qwen3_6_35b_a3b.rs  # Qwen 3 LLM Chat
+└── qwen3_asr_flash.rs  # Qwen 3 ASR Transcription
+tests/
+└── ...                 # Integration tests for each endpoint
+```
 
-### Response Resolution Logic
+### Core Logic Pattern
 
-The `resolve_image` and `resolve_video` functions in `src/lib.rs` implement a standard fallback strategy:
-1. **Status 200**: Attempts to decode the `action.file` field from the JSON response (Base64 encoded). If successful, returns the decoded bytes.
-2. **Status 402**: Returns an embedded "Top Up" image/video (`assets/topup.jpg` / `assets/topup-video.mp4`).
-3. **Other/Errors**: Returns an embedded "Fallback" image/video (`assets/fallback.png` / `assets/could-not-generate.mp4`).
+Each model module (e.g., `flux2_pro.rs`) follows this structure:
+
+1.  **`core_<model>` (Async)**: The target-agnostic async function. It constructs a JSON payload, sends a POST request to `https://femi.market/api` using basic auth, and processes the response.
+    -   **Success (200)**: Decodes the base64 `action.file` field from the JSON response into raw bytes.
+    -   **Top-up (402)**: Returns the embedded `TOPUP_IMAGE` or `TOPUP_VIDEO`.
+    -   **Error/Fallback**: Returns `FALLBACK_IMAGE` or `FALLBACK_VIDEO`.
+2.  **`native` Module (Non-WASM)**: Wraps `core_<model>` in an `extern "C"` function.
+    -   Handles C-string conversion.
+    -   Manages a global Tokio runtime (`crate::rt()`) to block on async calls.
+    -   Implements cancellation via a polling loop on a `cancel_flag` pointer.
+    -   Returns a raw pointer (`*mut u8`) and length (`*mut usize`) to the caller.
+3.  **`wasm` Module (WASM32)**: Wraps `core_<model>` in a `#[wasm_bindgen]` async function, returning a `Uint8Array`.
+
+### Shared Utilities (`src/lib.rs`)
+
+-   **`client()`**: A singleton `reqwest::Client` with a 10s connect timeout and 600s read timeout.
+-   **`rt()`**: A singleton `tokio::Runtime` (2 workers) for blocking async calls in native FFI.
+-   **`resolve_image` / `resolve_video`**: Helper functions that parse the JSON response, extract base64 data, or return embedded fallback assets.
+-   **Fallback Assets**: Embedded via `include_bytes!` from `assets/`:
+    -   `fallback.png`, `topup.jpg`
+    -   `could-not-generate.mp4`, `topup-video.mp4`
 
 ## Installation & Build
 
 ### Prerequisites
-- Rust Toolchain (stable)
-- For Android: `ndk` and `cargo-ndk`
-- For WebAssembly: `wasm-pack`
 
-### Building Native (Linux/macOS/Windows)
+-   Rust Toolchain (stable)
+-   For Android: `ndk`, `cargo-ndk` or `cargo-apk`
+-   For WASM: `wasm-pack`
 
+### Building
+
+**Native (Linux/macOS/Windows):**
 ```bash
 cargo build --release
 ```
 
-This produces a static library (`.a`/`.lib`) or dynamic library (`.so`/`.dylib`) depending on your `Cargo.toml` configuration.
-
-### Building for Android (JNI)
-
+**Android (JNI):**
 ```bash
+# Requires cargo-ndk or similar toolchain
 cargo ndk -t arm64-v8a -t armeabi-v7a build --release
 ```
 
-The resulting library can be loaded via `System.loadLibrary()` in Android. The JNI entry points are defined in `src/jni_api.rs`.
-
-### Building for WebAssembly
-
+**WebAssembly:**
 ```bash
 wasm-pack build --target web
 ```
 
-This produces a `.wasm` file and JS bindings compatible with browsers.
-
 ## Usage
 
-### Native (C/C++/Rust)
+### 1. Native / FFI Integration
 
-The library exposes C-compatible functions. You must link against the compiled library.
+The crate exposes stable C symbols. These are re-exported at the crate root for convenience.
 
-#### Example: Flux 2 Pro (Text-to-Image)
-
+**C Signature Example (Flux 2 Pro):**
 ```c
-#include <stdio.h>
-#include <stdlib.h>
-#include "rust_ffi.h" // Generated header or manual definition
+uint8_t* rust_ffi_flux2_pro(
+    const char* user,
+    const char* password,
+    const char* prompt,
+    const uint8_t* cancel_flag, // Pointer to atomic u8; set to non-zero to cancel
+    size_t* out_len
+);
+```
 
-int main() {
-    const char* user = "your_username";
-    const char* password = "your_password";
-    const char* prompt = "a red apple on a wooden table";
-    
-    // Cancel flag and output length pointers
-    uint8_t cancel = 0;
-    size_t len = 0;
-    
-    // Call the FFI function
-    uint8_t* result = rust_ffi_flux2_pro(user, password, prompt, &cancel, &len);
-    
-    if (result && len > 0) {
-        // Process the image bytes (result) of length (len)
-        // ...
-        
-        // IMPORTANT: Free the memory allocated by the Rust side
-        // This is handled automatically in Rust via Box::into_raw, 
-        // but the caller must free it if they take ownership.
-        // In this specific implementation, the Rust side returns a raw pointer
-        // that the caller is responsible for freeing if they want to keep it,
-        // or the JNI/Wasm layer handles it. 
-        // For pure C, you typically need a corresponding free function 
-        // or use the provided helper if available.
-    }
-    
-    return 0;
+**Rust Usage (Internal):**
+```rust
+use rust_ffi::rust_ffi_flux2_pro;
+
+let user = CString::new("my_user").unwrap();
+let pass = CString::new("my_pass").unwrap();
+let prompt = CString::new("a red apple").unwrap();
+let mut len = 0;
+
+let ptr = rust_ffi_flux2_pro(
+    user.as_ptr(),
+    pass.as_ptr(),
+    prompt.as_ptr(),
+    std::ptr::null(), // No cancellation
+    &mut len
+);
+
+if !ptr.is_null() {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    // Process bytes...
+    unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len))); }
 }
 ```
 
-#### Cancellation
+### 2. Android (JNI)
 
-All native FFI functions accept a `cancel_flag` pointer. If you set the byte at this address to `1`, the background task will stop after the current iteration (checked every 10ms) and return a fallback response.
+The `jni_api.rs` module automatically generates JNI functions mapped to Kotlin/Java methods. The naming convention follows:
+`Java_<package_path>_<class_name>_<method_name>`
 
-### WebAssembly (JavaScript/TypeScript)
+**Kotlin Example:**
+```kotlin
+// Assuming package: market.femi.kotlinapi
+// Class: FemiApiJvm
 
+external fun rustFfiFlux2Pro(
+    user: String,
+    password: String,
+    prompt: String,
+    cancelFlag: Long
+): ByteArray
+
+// Usage
+val result = FemiApiJvm.rustFfiFlux2Pro("user", "pass", "cat", 0L)
+```
+
+### 3. WebAssembly (WASM)
+
+**JavaScript/TypeScript Example:**
 ```javascript
-import init, { wasm_flux2_pro } from './pkg/rust_ffi.js';
+import init, { wasm_flux2_pro } from './rust_ffi_wasm.js';
 
 async function generate() {
     await init();
-    
-    const user = "your_username";
-    const password = "your_password";
-    const prompt = "a futuristic city";
-    
-    const uint8Array = await wasm_flux2_pro(user, password, prompt);
-    
-    // Convert Uint8Array to Blob or Image
-    const blob = new Blob([uint8Array], { type: 'image/png' });
+    const bytes = await wasm_flux2_pro("user", "pass", "dog");
+    // bytes is a Uint8Array
+    const blob = new Blob([bytes], { type: 'image/png' });
     const url = URL.createObjectURL(blob);
     console.log(url);
 }
 ```
 
-### Android (Kotlin/Java)
+## API Reference
 
-The library registers JNI functions automatically. You can call them from Java/Kotlin using the standard `System.loadLibrary`.
+### Image Generation
 
-```kotlin
-class FemiApiJvm {
-    companion object {
-        init {
-            System.loadLibrary("rust_ffi")
-        }
-    }
+| Function (Native) | Function (WASM) | Inputs | Description |
+| :--- | :--- | :--- | :--- |
+| `rust_ffi_flux2_pro` | `wasm_flux2_pro` | `user`, `pass`, `prompt` | Flux 2 Pro Text-to-Image |
+| `rust_ffi_flux2_dev_i2i` | `wasm_flux2_dev_i2i` | `user`, `pass`, `image_b64`, `prompt` | Flux 2 Dev Image-to-Image |
+| `rust_ffi_flux2_klein_i2i` | `wasm_flux2_klein_i2i` | `user`, `pass`, `image_b64`, `image2_b64`, `prompt` | Flux 2 Klein Image-to-Image (Multi-Image) |
+| `rust_ffi_z_image_turbo` | `wasm_z_image_turbo` | `user`, `pass`, `prompt` | Z Image Turbo Text-to-Image |
+| `rust_ffi_nano_banana2` | `wasm_nano_banana2` | `user`, `pass`, `prompt` | Nano Banana 2 Text-to-Image |
 
-    external fun rustFfiFlux2Pro(user: String, password: String, prompt: String, cancelFlag: Long): ByteArray
-}
+### Video Generation
 
-// Usage
-val result = FemiApiJvm().rustFfiFlux2Pro("user", "pass", "prompt", 0)
-```
+| Function (Native) | Function (WASM) | Inputs | Description |
+| :--- | :--- | :--- | :--- |
+| `rust_ffi_ltx2_3a2v` | `wasm_ltx2_3a2v` | `user`, `pass`, `image_b64`, `audio_b64`, `prompt` | LTX-2 Audio-to-Video |
+
+### LLM & Audio
+
+| Function (Native) | Function (WASM) | Inputs | Description |
+| :--- | :--- | :--- | :--- |
+| `rust_ffi_qwen3_6_35b_a3b` | `wasm_qwen3_6_35b_a3b` | `user`, `pass`, `messages_json` | Qwen 3 LLM Chat. Input/Output is JSON array of messages. |
+| `rust_ffi_qwen3_asr_flash` | `wasm_qwen3_asr_flash` | `user`, `pass`, `audio_b64` | Qwen 3 ASR. Returns lyrics/transcript string. |
 
 ## Testing
 
-Run the integration tests against the live API. Note that tests create temporary user accounts on the server.
+Integration tests are located in `tests/`. They require a live connection to the Femi Market API.
 
+**Run Tests:**
 ```bash
 cargo test
 ```
 
-### Test Structure
-- Tests use unique usernames (`funded-test-{uuid}`) to avoid collisions.
-- The server auto-funds new accounts with 50 credits.
-- Tests verify that valid inputs return non-empty, non-fallback results.
+**Test Behavior:**
+-   Tests create a unique user account per run (`funded-test-{uuid}`) to ensure isolation.
+-   The server auto-funds new accounts with 50 credits.
+-   Tests verify that valid inputs return non-fallback, non-top-up assets.
+-   Tests verify error handling (empty inputs, cancellation).
 
-## Conventions & Non-Obvious Details
+## Non-Obvious Conventions
 
-1. **Memory Management**: 
-   - Native FFI functions return `*mut u8`. The caller is responsible for freeing this memory if they retain it. The Rust side uses `Box::into_raw` to transfer ownership.
-   - In `jni_api.rs`, the memory is freed immediately after copying to the Java `byte[]`.
-   - In `wasm` modules, the memory is managed by the JS garbage collector via `js_sys::Uint8Array`.
-
-2. **Runtime**: 
-   - Native builds use a single-threaded Tokio runtime with 2 workers (`src/lib.rs::rt()`).
-   - WASM builds use the default async executor.
-
-3. **Fallback Assets**: 
-   - Embedded assets are included via `include_bytes!` in `src/lib.rs`. These are used for error states (402, network errors, etc.).
-
-4. **JSON Structure**: 
-   - All requests follow a consistent JSON schema:
-     ```json
-     {
-       "id": "<uuid>",
-       "user_id": "",
-       "action": {
-         "type": "<ModelType>",
-         // ... model-specific fields
-       }
-     }
-     ```
-
-5. **Cancellation**: 
-   - Cancellation is cooperative. The Rust side polls a memory address pointed to by `cancel_flag`. If the value is non-zero, it aborts and returns a fallback asset.
+1.  **Cancellation**: The `cancel_flag` parameter in native FFI functions is a pointer to an `AtomicU8`. The library polls this memory location every 10ms. Setting the value to any non-zero byte will abort the current request and return the fallback asset immediately.
+2.  **Memory Management (Native)**: Native FFI functions return a `*mut u8` allocated via `Box::into_raw`. The caller **must** free this memory using `Box::from_raw` after use to prevent leaks. The `tests/api_tests.rs` helper `take()` demonstrates this pattern.
+3.  **Base64 Inputs**: All image and audio inputs must be provided as Base64-encoded strings.
+4.  **Fallback Assets**: If the API returns a 402 (Payment Required) or any error, the library does not return an error code. Instead, it returns the bytes of an embedded "Top Up" or "Fallback" image/video. Callers should check the content type or compare against known fallback hashes if they need to distinguish between "success" and "payment required".
+5.  **JSON Messages (Qwen)**: The Qwen 3 LLM function expects a JSON string representing an array of message objects. It returns the same array structure with the assistant's response appended.
